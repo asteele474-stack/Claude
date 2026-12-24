@@ -5,7 +5,7 @@ description: Run the Alpaca + Claude paper-trading tools - the Committee Momentu
 
 # Trader
 
-Three tools at the repo root, all on the Alpaca **paper** account:
+Three tools at the repo root, on the Alpaca **paper** account unless noted:
 
 | Ask | Command | What it does |
 |---|---|---|
@@ -22,6 +22,6 @@ Three tools at the repo root, all on the Alpaca **paper** account:
 
 ## Guardrails
 
-- Never switch `paper=True` to live trading unless the user explicitly asks, and confirm again before any live run.
+- **Live trading** is only `python strategy.py --live --capital <dollars>`, which needs `ALPACA_LIVE_API_KEY` / `ALPACA_LIVE_SECRET_KEY`. Always run it without `--execute` first and show the plan; add `--execute` only after the user confirms that exact plan in this conversation. Never raise `--capital` beyond what the user named. `main.py` stays paper-only.
 - Don't change position sizing, caps or the universe without the user asking.
 - Backtest results describe the past only; say so, and say it is not financial advice if the user asks about real money.

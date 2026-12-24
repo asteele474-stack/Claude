@@ -16,6 +16,13 @@ Usage
   python strategy.py              # print the plan, place nothing
   python strategy.py --execute    # rebalance the Alpaca *paper* account
   python strategy.py --no-committee
+  python strategy.py --live --capital 1000            # LIVE plan, places nothing
+  python strategy.py --live --capital 1000 --execute  # LIVE orders with real money
+
+Live mode uses separate keys (ALPACA_LIVE_API_KEY / ALPACA_LIVE_SECRET_KEY) so paper
+keys can never place real trades, and --capital caps how many dollars the strategy
+manages. It treats every universe ETF in the account as its own and will sell ones
+it doesn't want, so run it in an account (or alongside holdings) where that is fine.
 """
 import argparse
 import json
@@ -186,17 +193,21 @@ def apply_verdicts(weights: dict[str, float], verdicts: dict[str, dict]) -> dict
 # Alpaca data + execution
 # ---------------------------------------------------------------------------
 
-def fetch_closes(symbols: list[str], days: int) -> pd.DataFrame:
+def fetch_closes(symbols: list[str], days: int, key: str | None = None,
+                 secret: str | None = None) -> pd.DataFrame:
     from alpaca.data.enums import Adjustment
     from alpaca.data.historical import StockHistoricalDataClient
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame
 
-    client = StockHistoricalDataClient(os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY"))
+    client = StockHistoricalDataClient(key or os.getenv("ALPACA_API_KEY"),
+                                       secret or os.getenv("ALPACA_SECRET_KEY"))
     bars = client.get_stock_bars(StockBarsRequest(
         symbol_or_symbols=symbols,
         timeframe=TimeFrame.Day,
         start=datetime.now() - timedelta(days=days),
+        # Free data plans can't query the most recent 15 minutes.
+        end=datetime.now() - timedelta(minutes=20),
         adjustment=Adjustment.ALL,
     )).df
     closes = bars["close"].unstack(level="symbol")
@@ -205,12 +216,12 @@ def fetch_closes(symbols: list[str], days: int) -> pd.DataFrame:
 
 
 def plan_orders(weights: dict[str, float], prices: pd.Series, equity: float,
-                held: dict[str, float]) -> list[tuple[str, str, int]]:
-    """Whole-share orders (symbol, side, qty) to move universe holdings to target weights."""
+                held: dict[str, float]) -> list[tuple[str, str, float]]:
+    """Fractional-share orders (symbol, side, qty) to move universe holdings to target weights."""
     orders = []
     for s in sorted(set(weights) | (set(held) & set(UNIVERSE))):
-        target_qty = math.floor(weights.get(s, 0) * equity / prices[s])
-        delta = target_qty - int(held.get(s, 0))
+        target_qty = math.floor(weights.get(s, 0) * equity / prices[s] * 1000) / 1000
+        delta = round(target_qty - held.get(s, 0), 3) if target_qty > 0 else -held.get(s, 0)
         if delta == 0:
             continue
         # Always fully exit dropped names; otherwise skip tiny rebalances.
@@ -222,16 +233,28 @@ def plan_orders(weights: dict[str, float], prices: pd.Series, equity: float,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--execute", action="store_true", help="submit orders to the Alpaca paper account")
+    parser.add_argument("--execute", action="store_true", help="submit the orders (paper unless --live)")
     parser.add_argument("--no-committee", action="store_true", help="skip the Claude risk committee")
+    parser.add_argument("--live", action="store_true", help="use the LIVE (real money) Alpaca account")
+    parser.add_argument("--capital", type=float, help="dollars the strategy may manage (required with --live)")
     args = parser.parse_args()
     load_dotenv()
+
+    if args.live:
+        key, secret = os.getenv("ALPACA_LIVE_API_KEY"), os.getenv("ALPACA_LIVE_SECRET_KEY")
+        if not (key and secret):
+            parser.error("--live needs ALPACA_LIVE_API_KEY and ALPACA_LIVE_SECRET_KEY")
+        if not args.capital or args.capital <= 0:
+            parser.error("--live needs --capital, the most dollars the strategy may manage")
+    else:
+        key, secret = os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY")
+    account_label = "LIVE" if args.live else "Paper"
 
     from alpaca.trading.client import TradingClient
     from alpaca.trading.enums import OrderSide, TimeInForce
     from alpaca.trading.requests import MarketOrderRequest
 
-    closes = fetch_closes(UNIVERSE, LOOKBACK_DAYS)
+    closes = fetch_closes(UNIVERSE, LOOKBACK_DAYS, key, secret)
     weights, table, regime = target_weights(closes)
     print(f"Regime: {'RISK-ON' if regime else 'RISK-OFF'}")
     print(table.sort_values("score", ascending=False).round(3).to_string(), "\n")
@@ -244,19 +267,26 @@ def main():
         weights = apply_verdicts(weights, verdicts)
         print("After committee:", weights or "all cash")
 
-    trading = TradingClient(os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY"), paper=True)
+    trading = TradingClient(key, secret, paper=not args.live)
     equity = float(trading.get_account().equity)
+    capital = min(args.capital, equity) if args.capital else equity
     held = {p.symbol: float(p.qty) for p in trading.get_all_positions()}
-    orders = plan_orders(weights, closes.iloc[-1], equity, held)
+    orders = plan_orders(weights, closes.iloc[-1], capital, held)
 
-    print(f"\nPaper equity: ${equity:,.2f}")
+    print(f"\n{account_label} equity: ${equity:,.2f}   strategy capital: ${capital:,.2f}")
+    if args.live:
+        mine = {s: q for s, q in held.items() if s in UNIVERSE}
+        if mine:
+            print(f"Universe ETFs already held (the strategy will resize these): {mine}")
+        if not trading.get_clock().is_open:
+            print("Market is closed: orders will queue and fill at the next open.")
     if not orders:
         print("Already on target. No orders.")
         return
     for s, side, qty in orders:
-        print(f"  {side.upper():4} {qty:>5} {s}")
+        print(f"  {side.upper():4} {qty:>9.3f} {s}")
     if not args.execute:
-        print("\nDry run. Re-run with --execute to place these paper orders.")
+        print(f"\nDry run. Re-run with --execute to place these {account_label.lower()} orders.")
         return
     for s, side, qty in orders:
         trading.submit_order(MarketOrderRequest(
@@ -264,7 +294,7 @@ def main():
             side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
             time_in_force=TimeInForce.DAY,
         ))
-    print(f"\nSubmitted {len(orders)} paper orders.")
+    print(f"\nSubmitted {len(orders)} {account_label.lower()} orders.")
 
 
 if __name__ == "__main__":
