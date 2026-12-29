@@ -12,6 +12,14 @@ downloaded here, downscaled, and embedded as local JPEGs inside the KMZ
 so they display offline with no auth needed. Use --no-thumbnails to skip
 this and fall back to a (non-clickable) note instead.
 
+Each scene's thumbnail is also draped on the map as a GroundOverlay over
+its real footprint (via gx:LatLonQuad), visible by default as soon as the
+KMZ is opened — not just inside the placemark popup. Use --no-raster to
+keep the popup thumbnail but skip the map overlay. Note this relies on
+local KMZ-embedded images and Google Earth's gx: extension, so it works
+in Google Earth (desktop/Pro/mobile/web) but NOT in Google My Maps, which
+supports neither embedded images nor gx:LatLonQuad.
+
 Usage:
   python export_kmz.py --lookback P7D --max-cloud 20 --out gen3_china.kmz
 """
@@ -28,7 +36,7 @@ from PIL import Image
 import catalog_watcher as cw
 
 GEN3_SENSOR_ID = "global-gen3"
-THUMBNAIL_WIDTH = 220
+THUMBNAIL_WIDTH = 320
 
 
 def feature_to_kml_polygon(feature: dict) -> str:
@@ -58,6 +66,56 @@ def feature_to_kml_polygon(feature: dict) -> str:
         "<Polygon><outerBoundaryIs><LinearRing><coordinates>"
         + ring_to_coord_text(outer)
         + "</coordinates></LinearRing></outerBoundaryIs></Polygon>"
+    )
+
+
+def feature_to_quad_corners(feature: dict) -> list | None:
+    """Return the 4 footprint corners in counter-clockwise order for gx:LatLonQuad."""
+    geom = feature.get("geometry", {})
+    gtype = geom.get("type")
+    coords = geom.get("coordinates")
+
+    if gtype == "Polygon":
+        ring = coords[0] if coords else []
+    elif gtype == "MultiPolygon":
+        ring = coords[0][0] if coords and coords[0] else []
+    else:
+        bbox = feature.get("bbox", [])
+        if len(bbox) != 4:
+            return None
+        west, south, east, north = bbox
+        ring = [[west, south], [east, south], [east, north], [west, north]]
+
+    # drop the closing duplicate point if present
+    if len(ring) >= 2 and ring[0] == ring[-1]:
+        ring = ring[:-1]
+    if len(ring) != 4:
+        return None
+
+    # shoelace formula: positive signed area = counter-clockwise already
+    signed_area = sum(
+        ring[i][0] * ring[(i + 1) % 4][1] - ring[(i + 1) % 4][0] * ring[i][1]
+        for i in range(4)
+    )
+    if signed_area < 0:
+        ring = list(reversed(ring))
+    return ring
+
+
+def feature_to_ground_overlay(feature: dict, thumbnails: dict) -> str:
+    scene_id = feature["id"]
+    if scene_id not in thumbnails:
+        return ""
+    corners = feature_to_quad_corners(feature)
+    if not corners:
+        return ""
+    coord_text = " ".join(f"{lon},{lat},0" for lon, lat in corners)
+    return (
+        "<GroundOverlay>"
+        f"<name>{escape(scene_id)}</name>"
+        "<Icon><href>files/" + escape(scene_id) + ".jpg</href></Icon>"
+        f"<gx:LatLonQuad><coordinates>{coord_text}</coordinates></gx:LatLonQuad>"
+        "</GroundOverlay>"
     )
 
 
@@ -138,16 +196,24 @@ def feature_to_placemark(feature: dict, thumbnails: dict) -> str:
     )
 
 
-def build_kml(features: list, title: str, thumbnails: dict) -> str:
+def build_kml(features: list, title: str, thumbnails: dict, with_raster: bool) -> str:
     placemarks = "\n".join(feature_to_placemark(f, thumbnails) for f in features)
+    overlays = ""
+    if with_raster:
+        overlays = "\n".join(
+            feature_to_ground_overlay(f, thumbnails) for f in features
+        )
+    # fill=0 (outline-only) when rasters are draped so the tint doesn't wash them out
+    poly_fill = "0000a5ff" if with_raster else "4000a5ff"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
-<kml xmlns="http://www.opengis.net/kml/2.2">
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">
 <Document>
 <name>{escape(title)}</name>
 <Style id="scenePolygon">
   <LineStyle><color>ff00a5ff</color><width>2</width></LineStyle>
-  <PolyStyle><color>4000a5ff</color></PolyStyle>
+  <PolyStyle><color>{poly_fill}</color></PolyStyle>
 </Style>
+{overlays}
 {placemarks}
 </Document>
 </kml>
@@ -162,6 +228,8 @@ def main() -> None:
     ap.add_argument("--out", default="gen3_china.kmz", help="Output KMZ path")
     ap.add_argument("--no-thumbnails", action="store_true",
                     help="Skip downloading/embedding browse thumbnails")
+    ap.add_argument("--no-raster", action="store_true",
+                    help="Keep popup thumbnails but skip draping them on the map as GroundOverlays")
     args = ap.parse_args()
 
     aoi = Path(args.aoi_file).read_text().strip() if args.aoi_file else cw.CHINA_WKT
@@ -185,7 +253,7 @@ def main() -> None:
               f"({len(matched) - len(thumbnails)} failed to fetch)")
 
     title = f"BlackSky Gen-3 China scenes <{args.max_cloud:.0f}% cloud ({args.lookback})"
-    kml = build_kml(matched, title, thumbnails)
+    kml = build_kml(matched, title, thumbnails, with_raster=not args.no_raster)
 
     out_path = Path(args.out)
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
